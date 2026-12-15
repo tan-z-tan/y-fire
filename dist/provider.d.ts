@@ -113,7 +113,17 @@ export declare class FireProvider extends ObservableV2<any> {
         data: Uint8Array | null;
     }) => void;
     readChunks: () => Promise<Uint8Array | undefined>;
+    private _readSaved;
+    private _stageSave;
     saveToFirestore: () => Promise<void>;
+    /**
+     * Merges the saved state into this doc and saves the result in one transaction.
+     * saveToFirestore replaces the saved state with this doc's, which drops a peer's
+     * save this client has not received (e.g. while its snapshot listener is down);
+     * here a save landing after the read makes Firestore rerun with it instead.
+     * Unlike saveToFirestore, a failure is thrown.
+     */
+    mergeAndSave: () => Promise<void>;
     sendToFirestoreQueue: () => void;
     sendCache: (from: string) => void;
     sendToQueue: ({ from, update }: {

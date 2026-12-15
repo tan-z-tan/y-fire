@@ -5,11 +5,14 @@ import {
   Unsubscribe,
   onSnapshot,
   doc,
-  setDoc,
   Bytes,
   serverTimestamp,
   writeBatch,
   runTransaction,
+  Transaction,
+  DocumentData,
+  DocumentReference,
+  SetOptions,
 } from "@firebase/firestore";
 import { collection } from "firebase/firestore";
 import * as Y from "yjs";
@@ -52,6 +55,12 @@ interface PeersRTC {
 const MAX_SIZE = 800000; // 800KB safety limit (Firestore limit is 1MB)
 // A Firestore commit request is capped at 10 MiB; leave room for field names and the main doc.
 const MAX_ATOMIC_SAVE_BYTES = 9.5 * 1024 * 1024;
+
+// A transaction or a write batch.
+interface SaveWriter {
+  set(ref: DocumentReference<DocumentData>, data: DocumentData): unknown;
+  set(ref: DocumentReference<DocumentData>, data: DocumentData, options: SetOptions): unknown;
+}
 
 /**
  * FireProvider class that handles firestore data sync and awareness
@@ -406,100 +415,116 @@ export class FireProvider extends ObservableV2<any> {
   // Reads main and its chunks in one transaction so they come from the same save;
   // a save landing between the snapshot and a separate chunk query mixes generations.
   readChunks = async (): Promise<Uint8Array | undefined> => {
+    return runTransaction(this.db, (tx) => this._readSaved(tx));
+  };
+
+  private _readSaved = async (tx: Transaction): Promise<Uint8Array | undefined> => {
     const mainRef = doc(this.db, this.documentPath);
     const chunksCollectionRef = collection(this.db, this.documentPath, "yfire_chunks");
-    return runTransaction(this.db, async (tx) => {
-      const main = await tx.get(mainRef);
-      const data = main.data();
-      if (!data) return undefined;
-      if (data.content) return data.content.toUint8Array() as Uint8Array;
-      if (!data.chunked) return undefined;
+    const main = await tx.get(mainRef);
+    const data = main.data();
+    if (!data) return undefined;
+    if (data.content) return data.content.toUint8Array() as Uint8Array;
+    if (!data.chunked) return undefined;
 
-      const chunkCount = data.chunkCount;
-      if (typeof chunkCount !== "number" || !Number.isInteger(chunkCount) || chunkCount < 1) {
-        throw new Error(`Invalid chunkCount: ${chunkCount}`);
-      }
-      // Chunks beyond chunkCount are left over from an earlier, larger save.
-      const chunkSnaps = await Promise.all(
-        Array.from({ length: chunkCount }, (_, i) => tx.get(doc(chunksCollectionRef, i.toString())))
-      );
-      const chunks = chunkSnaps.map((snap, i) => {
-        const chunkContent = snap.data()?.content;
-        if (!chunkContent) throw new Error(`Missing chunk ${i} of ${chunkCount}`);
-        return chunkContent.toUint8Array() as Uint8Array;
-      });
-
-      const totalLength = chunks.reduce((acc, chunk) => acc + chunk.length, 0);
-      const content = new Uint8Array(totalLength);
-      let offset = 0;
-      for (const chunk of chunks) {
-        content.set(chunk, offset);
-        offset += chunk.length;
-      }
-      return content;
+    const chunkCount = data.chunkCount;
+    if (typeof chunkCount !== "number" || !Number.isInteger(chunkCount) || chunkCount < 1) {
+      throw new Error(`Invalid chunkCount: ${chunkCount}`);
+    }
+    // Chunks beyond chunkCount are left over from an earlier, larger save.
+    const chunkSnaps = await Promise.all(
+      Array.from({ length: chunkCount }, (_, i) => tx.get(doc(chunksCollectionRef, i.toString())))
+    );
+    const chunks = chunkSnaps.map((snap, i) => {
+      const chunkContent = snap.data()?.content;
+      if (!chunkContent) throw new Error(`Missing chunk ${i} of ${chunkCount}`);
+      return chunkContent.toUint8Array() as Uint8Array;
     });
+
+    const totalLength = chunks.reduce((acc, chunk) => acc + chunk.length, 0);
+    const content = new Uint8Array(totalLength);
+    let offset = 0;
+    for (const chunk of chunks) {
+      content.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return content;
+  };
+
+  // Chunks and main go in one commit: written separately, concurrent saves
+  // interleave and leave chunks from different saves that no longer decode.
+  private _stageSave = (writer: SaveWriter, content: Uint8Array): void => {
+    const ref = doc(this.db, this.documentPath);
+    if (content.length > this.chunkThreshold) {
+      if (content.length > MAX_ATOMIC_SAVE_BYTES) {
+        throw new Error(
+          `State of ${content.length} bytes exceeds the ${MAX_ATOMIC_SAVE_BYTES} bytes a single Firestore commit can carry`
+        );
+      }
+      const chunkCount = Math.ceil(content.length / this.chunkThreshold);
+      const chunksCollectionRef = collection(this.db, this.documentPath, "yfire_chunks");
+      for (let i = 0; i < chunkCount; i++) {
+        const start = i * this.chunkThreshold;
+        const end = start + this.chunkThreshold;
+        writer.set(doc(chunksCollectionRef, i.toString()), {
+          content: Bytes.fromUint8Array(content.slice(start, end)),
+          index: i,
+        });
+      }
+      writer.set(
+        ref,
+        {
+          chunked: true,
+          chunkCount: chunkCount,
+          updatedAt: serverTimestamp(),
+          content: null, // Clear main content
+        },
+        { merge: true }
+      );
+    } else {
+      // Stale chunks are left in place; the loader ignores them once
+      // inline content is present.
+      writer.set(
+        ref,
+        { ...this.documentMapper(Bytes.fromUint8Array(content)), chunked: false },
+        { merge: true }
+      );
+    }
   };
 
   saveToFirestore = async () => {
     // This save captures every change queued so far (the state is encoded below).
     this.firestoreQueuedSince = null;
     try {
-      // current document to firestore
-      const ref = doc(this.db, this.documentPath);
-      const content = this._encodeStateAsUpdate();
-
-      if (content.length > this.chunkThreshold) {
-        // Chunking required
-        const chunkCount = Math.ceil(content.length / this.chunkThreshold);
-        const chunksCollectionRef = collection(
-          this.db,
-          this.documentPath,
-          "yfire_chunks"
-        );
-
-        // Chunks and main go in one batch: written separately, concurrent saves
-        // interleave and leave chunks from different saves that no longer decode.
-        if (content.length > MAX_ATOMIC_SAVE_BYTES) {
-          throw new Error(
-            `State of ${content.length} bytes exceeds the ${MAX_ATOMIC_SAVE_BYTES} bytes a single Firestore commit can carry`
-          );
-        }
-        const batch = writeBatch(this.db);
-        for (let i = 0; i < chunkCount; i++) {
-          const start = i * this.chunkThreshold;
-          const end = start + this.chunkThreshold;
-          batch.set(doc(chunksCollectionRef, i.toString()), {
-            content: Bytes.fromUint8Array(content.slice(start, end)),
-            index: i,
-          });
-        }
-        batch.set(
-          ref,
-          {
-            chunked: true,
-            chunkCount: chunkCount,
-            updatedAt: serverTimestamp(),
-            content: null, // Clear main content
-          },
-          { merge: true }
-        );
-        await batch.commit();
-      } else {
-        // No chunking needed
-        // Stale chunks are left in place; the loader ignores them once
-        // inline content is present.
-        await setDoc(
-          ref,
-          { ...this.documentMapper(Bytes.fromUint8Array(content)), chunked: false },
-          { merge: true }
-        );
-      }
+      const batch = writeBatch(this.db);
+      this._stageSave(batch, this._encodeStateAsUpdate());
+      await batch.commit();
       this.deleteLocal(); // We have successfully saved to Firestore, empty indexedDb for now
     } catch (error) {
       this.consoleHandler("error saving to firestore", error);
     } finally {
       if (this.onSaving) this.onSaving(false);
     }
+  };
+
+  /**
+   * Merges the saved state into this doc and saves the result in one transaction.
+   * saveToFirestore replaces the saved state with this doc's, which drops a peer's
+   * save this client has not received (e.g. while its snapshot listener is down);
+   * here a save landing after the read makes Firestore rerun with it instead.
+   * Unlike saveToFirestore, a failure is thrown.
+   */
+  mergeAndSave = async (): Promise<void> => {
+    if (this.firestoreTimeout) clearTimeout(this.firestoreTimeout);
+    this.firestoreQueuedSince = null;
+    await runTransaction(this.db, async (tx) => {
+      const saved = await this._readSaved(tx);
+      // Applying the same state again on a rerun is a no-op.
+      if (saved) this._applyUpdate(saved, "origin:firebase/update");
+      this._stageSave(tx, this._encodeStateAsUpdate());
+    });
+    if (hasPendingStructs(this.doc)) this.requestResync();
+    this.deleteLocal();
   };
 
   sendToFirestoreQueue = () => {
